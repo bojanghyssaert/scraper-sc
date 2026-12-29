@@ -46,6 +46,9 @@ dist-ssr/
 *.swp
 *.swo
 
+# Rust / Tauri build artifacts
+src-tauri/target/
+
 # Besturingssysteem
 .DS_Store
 Thumbs.db
