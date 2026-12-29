@@ -4,9 +4,8 @@
 
 import { computed, ref } from 'vue'
 import {
-  downloadPlaylistZipBlob,
+  downloadPlaylistZipFile,
   downloadTrackStream,
-  saveFileWithPickerOrFallback,
 } from '../services/api'
 
 export function useDownload() {
@@ -138,23 +137,13 @@ export function useDownload() {
     const suggestedFilename = `${safeTitle}.zip`
 
     try {
-      const blob = await downloadPlaylistZipBlob({
-        playlistTitle: playlist.title,
+      const saveResult = await downloadPlaylistZipFile({
+        suggestedFilename,
         trackUrls: urlsToDownload,
         normalize: normalizeAudio,
-      })
-
-      zipProgressText.value = 'ZIP-archief ontvangen...'
-
-      const saveResult = await saveFileWithPickerOrFallback({
-        blob,
-        suggestedFilename,
-        pickerTypes: [
-          {
-            description: 'ZIP-archief',
-            accept: { 'application/zip': ['.zip'] },
-          },
-        ],
+        onProgress: ({ text }) => {
+          if (text) zipProgressText.value = text
+        },
       })
 
       if (saveResult.aborted) {
@@ -162,9 +151,7 @@ export function useDownload() {
         return
       }
 
-      zipSuccess.value = saveResult.method === 'picker'
-        ? `'${suggestedFilename}' is succesvol opgeslagen!`
-        : `'${suggestedFilename}' is succesvol gedownload!`
+      zipSuccess.value = `'${suggestedFilename}' is succesvol opgeslagen!`
       zipProgressText.value = 'Voltooid!'
     } catch (err) {
       zipError.value = err.message || 'Onverwachte fout bij het downloaden van de ZIP.'
