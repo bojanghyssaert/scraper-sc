@@ -46,7 +46,7 @@ export function useSearch({ onSelectTrack = () => {}, onUrlPasted = () => {} } =
       const results = await searchSoundCloud(query, 8)
       searchResults.value = results
     } catch (err) {
-      searchError.value = err.message || 'Verbindingsfout: controleer of de backend actief is op poort 8000.'
+      searchError.value = err.message || 'Kan zoekresultaten niet ophalen van SoundCloud.'
       searchResults.value = []
     } finally {
       searching.value = false

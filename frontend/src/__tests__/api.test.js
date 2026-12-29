@@ -1,16 +1,36 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+vi.mock('@tauri-apps/api/core', () => {
+  class MockChannel {
+    constructor() {
+      this.onmessage = null
+    }
+  }
+  return {
+    invoke: vi.fn(),
+    Channel: MockChannel,
+  }
+})
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  save: vi.fn(),
+}))
+
+import { invoke } from '@tauri-apps/api/core'
+import { save } from '@tauri-apps/plugin-dialog'
 import {
   isSoundCloudUrl,
   formatDuration,
   getTrackInfo,
   searchSoundCloud,
   getPreviewAudioUrl,
-  downloadPlaylistZipBlob,
+  downloadTrackStream,
+  downloadPlaylistZipFile,
 } from '../services/api'
 
-describe('services/api.js', () => {
+describe('services/api.js (Tauri v2 IPC)', () => {
   beforeEach(() => {
-    vi.restoreAllMocks()
+    vi.clearAllMocks()
   })
 
   describe('isSoundCloudUrl', () => {
@@ -43,39 +63,41 @@ describe('services/api.js', () => {
   })
 
   describe('getTrackInfo', () => {
-    it('haalt succesvol track metadata op', async () => {
+    it('haalt succesvol track metadata op via Tauri invoke', async () => {
       const mockData = {
         type: 'track',
         title: 'Test Track',
         artist: 'Test Artist',
-        formats: [{ id: 'mp3', label: 'MP3' }],
+        formats: [{ id: 'mp3', label: 'MP3 (Standaard)', extension: '.mp3' }],
       }
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => mockData,
-      })
+      invoke.mockResolvedValueOnce(mockData)
 
       const result = await getTrackInfo('https://soundcloud.com/artist/test-track')
       expect(result.title).toBe('Test Track')
-      expect(global.fetch).toHaveBeenCalledTimes(1)
-      expect(global.fetch).toHaveBeenCalledWith(expect.stringContaining('/api/track?url='))
+      expect(invoke).toHaveBeenCalledWith('get_track_info', {
+        url: 'https://soundcloud.com/artist/test-track',
+      })
     })
 
-    it('werpt fout op bij HTTP fouten', async () => {
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: false,
-        status: 404,
-        json: async () => ({ detail: 'Track niet gevonden' }),
+    it('werpt fout op bij backend-fouten', async () => {
+      invoke.mockRejectedValueOnce({
+        code: 'SOUNDCLOUD_ERROR',
+        status: 400,
+        message: 'Track niet gevonden',
+        is_drm: false,
       })
 
-      await expect(getTrackInfo('https://soundcloud.com/artist/missing')).rejects.toThrow('Track niet gevonden')
+      await expect(getTrackInfo('https://soundcloud.com/artist/missing')).rejects.toThrow(
+        'Track niet gevonden'
+      )
     })
 
-    it('herkent DRM-foutstatus (403)', async () => {
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: false,
+    it('herkent DRM-foutstatus', async () => {
+      invoke.mockRejectedValueOnce({
+        code: 'DRM',
         status: 403,
-        json: async () => ({ detail: 'DRM-beveiligd door SoundCloud' }),
+        message: 'DRM-beveiligd door SoundCloud',
+        is_drm: true,
       })
 
       try {
@@ -83,44 +105,39 @@ describe('services/api.js', () => {
         expect.unreachable()
       } catch (err) {
         expect(err.isDrm).toBe(true)
+        expect(err.status).toBe(403)
         expect(err.message).toContain('DRM')
       }
     })
   })
 
   describe('searchSoundCloud', () => {
-    it('geeft een lege lijst terug bij een lege query', async () => {
+    it('geeft een lege lijst terug bij een lege query zonder invoke', async () => {
       const results = await searchSoundCloud('')
       expect(results).toEqual([])
+      expect(invoke).not.toHaveBeenCalled()
     })
 
-    it('haalt zoekresultaten op', async () => {
-      const mockResults = [{ id: 1, title: 'Result 1' }, { id: 2, title: 'Result 2' }]
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ results: mockResults }),
-      })
+    it('haalt zoekresultaten op via Tauri invoke', async () => {
+      const mockResults = [{ title: 'Result 1' }, { title: 'Result 2' }]
+      invoke.mockResolvedValueOnce(mockResults)
 
       const results = await searchSoundCloud('ODESZA', 8)
       expect(results).toHaveLength(2)
       expect(results[0].title).toBe('Result 1')
+      expect(invoke).toHaveBeenCalledWith('search_tracks', { query: 'ODESZA', limit: 8 })
     })
 
-    it('werpt een fout op bij serverfout', async () => {
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: false,
-        status: 500,
-        json: async () => ({ detail: 'Zoekfout' }),
-      })
-
+    it('werpt een fout op bij zoekfout', async () => {
+      invoke.mockRejectedValueOnce({ message: 'Zoekfout', status: 400, is_drm: false })
       await expect(searchSoundCloud('test')).rejects.toThrow('Zoekfout')
     })
   })
 
   describe('getPreviewAudioUrl', () => {
-    it('bouwt een correcte preview-URL met format_id', () => {
+    it('bouwt een correcte scpreview custom-protocol URL met format_id', () => {
       const url = getPreviewAudioUrl('https://soundcloud.com/artist/track', 'm4a')
-      expect(url).toContain('/api/preview?url=')
+      expect(url).toContain('http://scpreview.localhost/preview?url=')
       expect(url).toContain('&format_id=m4a')
     })
 
@@ -130,30 +147,60 @@ describe('services/api.js', () => {
     })
   })
 
-  describe('downloadPlaylistZipBlob', () => {
-    it('stuurt POST-verzoek en geeft een blob terug', async () => {
-      const mockBlob = new Blob(['mock zip content'], { type: 'application/zip' })
-      global.fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        blob: async () => mockBlob,
+  describe('downloadTrackStream', () => {
+    it('retourneert aborted wanneer gebruiker het dialoogvenster annuleert', async () => {
+      save.mockResolvedValueOnce(null)
+      const res = await downloadTrackStream({
+        trackUrl: 'https://soundcloud.com/artist/track',
+        filename: 'Artist - Track.mp3',
+      })
+      expect(res.aborted).toBe(true)
+      expect(invoke).not.toHaveBeenCalled()
+    })
+
+    it('roept download_track aan met savePath en Channel', async () => {
+      save.mockResolvedValueOnce('C:\\Downloads\\Artist - Track.mp3')
+      invoke.mockResolvedValueOnce(undefined)
+
+      const res = await downloadTrackStream({
+        trackUrl: 'https://soundcloud.com/artist/track',
+        formatId: 'mp3',
+        normalize: true,
+        filename: 'Artist - Track.mp3',
       })
 
-      const blob = await downloadPlaylistZipBlob({
-        playlistTitle: 'Summer Vibes',
+      expect(res.success).toBe(true)
+      expect(invoke).toHaveBeenCalledWith(
+        'download_track',
+        expect.objectContaining({
+          url: 'https://soundcloud.com/artist/track',
+          formatId: 'mp3',
+          normalize: true,
+          savePath: 'C:\\Downloads\\Artist - Track.mp3',
+        })
+      )
+    })
+  })
+
+  describe('downloadPlaylistZipFile', () => {
+    it('roept download_playlist_zip aan met savePath en trackUrls', async () => {
+      save.mockResolvedValueOnce('C:\\Downloads\\Summer Vibes.zip')
+      invoke.mockResolvedValueOnce(1)
+
+      const res = await downloadPlaylistZipFile({
+        suggestedFilename: 'Summer Vibes.zip',
         trackUrls: ['https://soundcloud.com/a/1'],
         normalize: true,
       })
 
-      expect(blob).toBeInstanceOf(Blob)
-      expect(global.fetch).toHaveBeenCalledWith(
-        expect.stringContaining('/api/download-zip'),
+      expect(res.success).toBe(true)
+      expect(res.count).toBe(1)
+      expect(invoke).toHaveBeenCalledWith(
+        'download_playlist_zip',
         expect.objectContaining({
-          method: 'POST',
-          body: JSON.stringify({
-            playlist_title: 'Summer Vibes',
-            track_urls: ['https://soundcloud.com/a/1'],
-            normalize: true,
-          }),
+          trackUrls: ['https://soundcloud.com/a/1'],
+          normalize: true,
+          savePath: 'C:\\Downloads\\Summer Vibes.zip',
         })
       )
     })

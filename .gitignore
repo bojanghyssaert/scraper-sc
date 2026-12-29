@@ -46,6 +46,10 @@ dist-ssr/
 *.swp
 *.swo
 
+# Rust / Tauri build artifacts & gebundelde FFmpeg sidecar binary
+src-tauri/target/
+src-tauri/binaries/*.exe
+
 # Besturingssysteem
 .DS_Store
 Thumbs.db

@@ -1,9 +1,34 @@
 /**
- * SoundCloud Scraper API service.
- * Bevat alle netwerkinteracties naar de FastAPI-backend en bestandsopslaglogica.
+ * SoundCloud Downloader Desktop API service (Tauri v2 IPC).
+ * Alle communicatie verloopt rechtstreeks via Rust-commando's, Tauri Channels
+ * en het native bestandsdialoog zonder HTTP-server.
  */
 
-export const API_BASE = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
+import { Channel, invoke } from '@tauri-apps/api/core'
+import { save } from '@tauri-apps/plugin-dialog'
+
+/**
+ * Normaliseert een Rust CommandError naar een JS Error met .isDrm, .status en .detail.
+ */
+function buildTauriError(rawErr, fallbackMessage, targetUrl = '') {
+  if (rawErr && typeof rawErr === 'object') {
+    const detailMsg = typeof rawErr.message === 'string' ? rawErr.message : ''
+    const isDrm = Boolean(rawErr.is_drm) || rawErr.code === 'DRM' || detailMsg.toLowerCase().includes('drm')
+    const error = new Error(detailMsg || fallbackMessage)
+    error.status = rawErr.status || (isDrm ? 403 : 400)
+    error.isDrm = isDrm
+    error.detail = detailMsg
+    if (targetUrl) error.targetUrl = targetUrl
+    return error
+  }
+
+  const msg = typeof rawErr === 'string' ? rawErr : fallbackMessage
+  const error = new Error(msg)
+  error.isDrm = msg.toLowerCase().includes('drm')
+  error.detail = msg
+  if (targetUrl) error.targetUrl = targetUrl
+  return error
+}
 
 /**
  * Valideert of een string een geldige SoundCloud track- of playlist-URL is.
@@ -39,244 +64,147 @@ export function formatDuration(ms) {
 }
 
 /**
- * Haalt metadata op van een SoundCloud-track of playlist.
+ * Haalt metadata op van een SoundCloud-track of playlist via Rust.
  */
 export async function getTrackInfo(url) {
   const targetUrl = url.trim()
-  const res = await fetch(`${API_BASE}/api/track?url=${encodeURIComponent(targetUrl)}`)
-  const data = await res.json().catch(() => ({}))
-
-  if (!res.ok) {
-    const detailMsg = typeof data.detail === 'string' ? data.detail : ''
-    const isDrm = res.status === 403 || detailMsg.toLowerCase().includes('drm')
-    const error = new Error(detailMsg || `Fout ${res.status}: Kan track niet ophalen.`)
-    error.status = res.status
-    error.isDrm = isDrm
-    error.detail = detailMsg
-    error.targetUrl = targetUrl
-    throw error
+  try {
+    return await invoke('get_track_info', { url: targetUrl })
+  } catch (err) {
+    throw buildTauriError(err, 'Kan track niet ophalen.', targetUrl)
   }
-
-  return data
 }
 
 /**
- * Zoekt tracks op SoundCloud op basis van een zoekopdracht.
+ * Zoekt tracks op SoundCloud op basis van een zoekopdracht via Rust.
  */
 export async function searchSoundCloud(query, limit = 8) {
   const cleanQuery = query.trim()
   if (!cleanQuery) return []
 
-  const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(cleanQuery)}&limit=${limit}`)
-  const data = await res.json().catch(() => ({}))
-
-  if (!res.ok) {
-    const detailMsg = typeof data.detail === 'string' ? data.detail : ''
-    const error = new Error(detailMsg || `Fout ${res.status}: Kan zoekresultaten niet ophalen.`)
-    error.status = res.status
-    throw error
+  try {
+    const results = await invoke('search_tracks', { query: cleanQuery, limit })
+    return Array.isArray(results) ? results : []
+  } catch (err) {
+    throw buildTauriError(err, 'Kan zoekresultaten niet ophalen.')
   }
-
-  return Array.isArray(data.results) ? data.results : []
 }
 
 /**
- * Genereert de volledige audio preview-URL voor weergave in de audiospeler.
+ * Genereert de custom Tauri URI-protocol URL voor directe weergave in <audio>.
+ * Op Windows (WebView2) wordt het custom protocol `scpreview` gemapt op `http://scpreview.localhost`.
  */
 export function getPreviewAudioUrl(trackUrl, formatId = '') {
   if (!trackUrl || !trackUrl.trim()) return ''
-  let url = `${API_BASE}/api/preview?url=${encodeURIComponent(trackUrl.trim())}`
+  let url = `http://scpreview.localhost/preview?url=${encodeURIComponent(trackUrl.trim())}`
   if (formatId) {
     url += `&format_id=${encodeURIComponent(formatId)}`
   }
   return url
 }
 
-/**
- * Slaat een blob of reeks chunks op via de File System Access API met fallback naar <a> download.
- */
-export async function saveFileWithPickerOrFallback({
-  blob,
-  suggestedFilename,
-  pickerTypes = [],
-}) {
-  const useFSA = typeof window.showSaveFilePicker === 'function'
-  let fileHandle = null
-
-  if (useFSA) {
-    try {
-      fileHandle = await window.showSaveFilePicker({
-        suggestedName: suggestedFilename,
-        types: pickerTypes,
-      })
-      const writable = await fileHandle.createWritable()
-      await writable.write(blob)
-      await writable.close()
-      return { success: true, method: 'picker' }
-    } catch (err) {
-      if (err.name === 'AbortError') {
-        return { success: false, aborted: true }
-      }
-      fileHandle = null
-    }
+function getDialogFiltersForExtension(filename) {
+  const ext = (filename.includes('.') ? filename.split('.').pop() : 'mp3').toLowerCase()
+  const labels = {
+    mp3: 'MP3-audiobestand',
+    m4a: 'M4A-audiobestand',
+    ogg: 'OGG-audiobestand',
+    wav: 'WAV-audiobestand',
+    flac: 'FLAC-audiobestand',
+    aiff: 'AIFF-audiobestand',
+    aif: 'AIFF-audiobestand',
+    zip: 'ZIP-archief',
   }
-
-  // Fallback naar <a download>
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = suggestedFilename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-  return { success: true, method: 'fallback' }
+  return [
+    {
+      name: labels[ext] || 'Audiobestand',
+      extensions: [ext],
+    },
+  ]
 }
 
 /**
- * Downloadt een track via chunked streaming en roept optioneel de progress-callback aan.
+ * Downloadt een track rechtstreeks naar schijf via Rust en stuurt live voortgang via Tauri Channel.
  */
 export async function downloadTrackStream({
   trackUrl,
   formatId,
   normalize = false,
   filename = 'track.mp3',
-  mediaType = 'audio/mpeg',
   onProgress = () => {},
 }) {
   const targetUrl = trackUrl.trim()
-  const formatQuery = formatId ? `&format_id=${encodeURIComponent(formatId)}` : ''
-  const normalizeQuery = `&normalize=${normalize}`
 
-  const res = await fetch(`${API_BASE}/api/download?url=${encodeURIComponent(targetUrl)}${formatQuery}${normalizeQuery}`)
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}))
-    const detailMsg = typeof data.detail === 'string' ? data.detail : ''
-    const isDrm = res.status === 403 || detailMsg.toLowerCase().includes('drm')
-    const error = new Error(detailMsg || `Fout ${res.status}: Download mislukt.`)
-    error.status = res.status
-    error.isDrm = isDrm
-    error.targetUrl = targetUrl
-    throw error
+  const savePath = await save({
+    defaultPath: filename,
+    filters: getDialogFiltersForExtension(filename),
+  })
+
+  if (!savePath) {
+    return { aborted: true }
   }
 
-  const contentLength = res.headers.get('content-length')
-  const totalBytes = contentLength ? parseInt(contentLength, 10) : 0
-  const reader = res.body.getReader()
-
-  const ext = (filename.includes('.') ? '.' + filename.split('.').pop() : '.mp3').toLowerCase()
-  let pickerTypes = [{ description: 'MP3-audiobestand', accept: { 'audio/mpeg': ['.mp3'] } }]
-  if (ext === '.m4a') {
-    pickerTypes = [{ description: 'M4A-audiobestand', accept: { 'audio/mp4': ['.m4a'] } }]
-  } else if (ext === '.ogg') {
-    pickerTypes = [{ description: 'OGG-audiobestand', accept: { 'audio/ogg': ['.ogg'] } }]
-  } else if (ext === '.wav') {
-    pickerTypes = [{ description: 'WAV-audiobestand', accept: { 'audio/wav': ['.wav'] } }]
-  } else if (ext === '.flac') {
-    pickerTypes = [{ description: 'FLAC-audiobestand', accept: { 'audio/flac': ['.flac'] } }]
-  } else if (ext === '.aiff' || ext === '.aif') {
-    pickerTypes = [{ description: 'AIFF-audiobestand', accept: { 'audio/aiff': ['.aiff', '.aif'] } }]
+  const onEvent = new Channel()
+  onEvent.onmessage = (prog) => {
+    onProgress({
+      downloaded: prog.downloaded ?? 0,
+      totalBytes: prog.totalBytes ?? 0,
+      percent: prog.percent ?? 0,
+      text: prog.text || 'Downloaden...',
+    })
   }
 
-  const useFSA = typeof window.showSaveFilePicker === 'function'
-  let fileHandle = null
-  let writable = null
-  const chunks = []
-
-  if (useFSA) {
-    try {
-      fileHandle = await window.showSaveFilePicker({
-        suggestedName: filename,
-        types: pickerTypes,
-      })
-      writable = await fileHandle.createWritable()
-    } catch (err) {
-      if (err.name === 'AbortError') {
-        return { aborted: true }
-      }
-      fileHandle = null
-    }
+  try {
+    await invoke('download_track', {
+      url: targetUrl,
+      formatId: formatId || null,
+      normalize: Boolean(normalize),
+      savePath,
+      onProgress: onEvent,
+    })
+    return { success: true, method: 'picker', savePath }
+  } catch (err) {
+    throw buildTauriError(err, 'Download mislukt.', targetUrl)
   }
-
-  let downloaded = 0
-  onProgress({ downloaded: 0, totalBytes, percent: 0, text: 'Downloaden...' })
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-    downloaded += value.byteLength
-
-    if (writable) {
-      await writable.write(value)
-    } else {
-      chunks.push(value)
-    }
-
-    if (totalBytes > 0) {
-      const pct = Math.min(100, (downloaded / totalBytes) * 100)
-      const mb = (downloaded / 1048576).toFixed(1)
-      const tot = (totalBytes / 1048576).toFixed(1)
-      onProgress({
-        downloaded,
-        totalBytes,
-        percent: pct,
-        text: `${mb} MB / ${tot} MB (${Math.round(pct)}%)`,
-      })
-    } else {
-      const mb = (downloaded / 1048576).toFixed(1)
-      onProgress({
-        downloaded,
-        totalBytes,
-        percent: 0,
-        text: `${mb} MB gedownload...`,
-      })
-    }
-  }
-
-  if (writable) {
-    await writable.close()
-    return { success: true, method: 'picker' }
-  }
-
-  const blob = new Blob(chunks, { type: mediaType || 'audio/mpeg' })
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  document.body.removeChild(a)
-  URL.revokeObjectURL(url)
-  return { success: true, method: 'fallback' }
 }
 
 /**
- * Downloadt een selectie van tracks als één .zip-archief.
+ * Downloadt geselecteerde playlist-tracks parallel in Rust en schrijft direct een .zip naar schijf.
  */
-export async function downloadPlaylistZipBlob({
-  playlistTitle,
+export async function downloadPlaylistZipFile({
+  suggestedFilename = 'playlist.zip',
   trackUrls,
   normalize = false,
+  onProgress = () => {},
 }) {
-  const res = await fetch(`${API_BASE}/api/download-zip`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      playlist_title: playlistTitle,
-      track_urls: trackUrls,
-      normalize,
-    }),
+  const savePath = await save({
+    defaultPath: suggestedFilename,
+    filters: getDialogFiltersForExtension(suggestedFilename),
   })
 
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}))
-    const detailMsg = data.detail || `Fout ${res.status}: Download van ZIP mislukt.`
-    const error = new Error(detailMsg)
-    error.status = res.status
-    throw error
+  if (!savePath) {
+    return { aborted: true }
   }
 
-  return await res.blob()
+  const onEvent = new Channel()
+  onEvent.onmessage = (prog) => {
+    onProgress({
+      downloaded: prog.downloaded ?? 0,
+      totalBytes: prog.totalBytes ?? 0,
+      percent: prog.percent ?? 0,
+      text: prog.text || 'Tracks downloaden...',
+    })
+  }
+
+  try {
+    const count = await invoke('download_playlist_zip', {
+      trackUrls,
+      normalize: Boolean(normalize),
+      savePath,
+      onProgress: onEvent,
+    })
+    return { success: true, method: 'picker', count, savePath }
+  } catch (err) {
+    throw buildTauriError(err, 'Download van ZIP mislukt.')
+  }
 }
